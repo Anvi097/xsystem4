@@ -454,6 +454,13 @@ static void error_handler(const char *msg)
 int main(int argc, char *argv[])
 {
 	sys_error_handler = error_handler;
+#ifdef __vita__
+	extern int sceIoMkdir(const char *dirname, unsigned int mode);
+	sceIoMkdir("ux0:data/xsystem4", 0777);
+	freopen("ux0:data/xsystem4/log.txt", "w", stderr);
+	setvbuf(stderr, NULL, _IONBF, 0);
+	fprintf(stderr, "xsystem4 starting (build " __DATE__ " " __TIME__ ")\n");
+#endif
 
 	char *ainfile;
 	int err = AIN_SUCCESS;
@@ -579,6 +586,10 @@ int main(int argc, char *argv[])
 	}
 	argc -= optind;
 	argv += optind;
+#ifdef __vita__
+	static char *vita_argv[] = { "ux0:data/rance01", NULL };
+	if (argc < 1) { argv = vita_argv; argc = 1; }
+#endif
 
 	if (argc < 1) {
 		if (!config_init_with_dir(".")) {
@@ -626,6 +637,13 @@ int main(int argc, char *argv[])
 		free(config.save_dir);
 		config.save_dir = strdup(savedir);
 	}
+#ifdef __vita__
+	if (!config.save_dir) {
+		extern int sceIoMkdir(const char *, unsigned int);
+		sceIoMkdir("ux0:data/rance01/SaveData", 0777);
+		config.save_dir = strdup("ux0:data/rance01/SaveData");
+	}
+#endif
 	if (!config.save_dir)
 		config.save_dir = get_save_path(ini_save_folder);
 	free(ini_save_folder);

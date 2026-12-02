@@ -36,9 +36,13 @@ struct sdl_private sdl;
 
 static const GLchar glsl_preamble[] =
 #ifdef USE_GLES
+#ifdef __vita__
+	"precision highp float;\n";
+#else
 	"#version 300 es\n"
 	"precision highp float;\n"
 	"precision highp int;\n";
+#endif
 #else
 	"#version 140\n";
 #endif
@@ -74,7 +78,15 @@ static bool wait_vsync = false;
 
 static GLchar *read_shader_file(const char *path)
 {
+#ifdef __vita__
+	char vita_path[PATH_MAX];
+	snprintf(vita_path, PATH_MAX, "app0:/%s", path);
+	GLchar *source = SDL_LoadFile(vita_path, NULL);
+	if (!source)
+		source = SDL_LoadFile(path, NULL);
+#else
 	GLchar *source = SDL_LoadFile(path, NULL);
+#endif
 	if (!source) {
 		char full_path[PATH_MAX];
 		snprintf(full_path, PATH_MAX, XSYS4_DATA_DIR "/%s", path);
@@ -233,7 +245,11 @@ int gfx_init(void)
 		ERROR("SDL_Init failed: %s", SDL_GetError());
 
 #ifdef USE_GLES
+#ifdef __vita__
+	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+#else
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+#endif
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
 #else
@@ -299,6 +315,9 @@ static void main_surface_init(int w, int h)
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, NULL);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	// GLES2 requires CLAMP_TO_EDGE for non-power-of-two textures
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 	glBindTexture(GL_TEXTURE_2D, 0);
 
 	main_surface.w = w;
@@ -343,6 +362,12 @@ void gfx_update_screen_scale(void)
 {
 	int display_w, display_h;
 	SDL_GL_GetDrawableSize(sdl.window, &display_w, &display_h);
+#ifdef __vita__
+	// SDL reports the window size (the game's resolution), but vitaGL
+	// always draws to the 960x544 screen.
+	display_w = 960;
+	display_h = 544;
+#endif
 
 	if (display_w * sdl.h == display_h * sdl.w) {
 		// The aspect ratios are the same, just scale appropriately.

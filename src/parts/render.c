@@ -82,6 +82,12 @@ static void parts_render_texture(struct texture *texture, mat4 mw_transform, Rec
 	glUniform3fv(parts_shader.add_color, 1, add_color);
 	glUniform3fv(parts_shader.multiply_color, 1, multiply_color);
 	glUniform1i(parts_shader.draw_filter, draw_filter);
+	{ /* Vita: parts.f.glsl uses vita_tex_size instead of textureSize() */
+		static GLint vita_ts_loc = -2;
+		if (vita_ts_loc == -2)
+			vita_ts_loc = glGetUniformLocation(parts_shader.shader.program, "vita_tex_size");
+		glUniform2f(vita_ts_loc, (GLfloat)texture->w, (GLfloat)texture->h);
+	}
 
 	struct parts *clipper = alpha_clipper ? parts_try_get(alpha_clipper) : NULL;
 	if (clipper) {

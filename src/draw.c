@@ -23,6 +23,45 @@
 #include "gfx/private.h"
 #include "system4.h"
 
+/* Vita port: vitaGL has no constant blend factors (GL_CONSTANT_COLOR etc.).
+ * These shims record the constant and rewrite the blend function into an
+ * equivalent one; shaders/copy_const.f.glsl then applies the constant.
+ *   mode 1: out = tex * const
+ *   mode 2: out = (tex.rgb, const.a)
+ *   mode 3: out = (tex.rgb * const.rgb, const.a)
+ *   mode 4: out = const.rgb
+ */
+#include <stdio.h>
+static GLfloat vita_bc[4];
+static int vita_blend_mode;
+static GLfloat vita_tex_w, vita_tex_h;
+
+static void vita_glBlendColor(GLfloat r, GLfloat g, GLfloat b, GLfloat a)
+{
+        vita_bc[0] = r; vita_bc[1] = g; vita_bc[2] = b; vita_bc[3] = a;
+}
+
+static void vita_glBlendFuncSeparate(GLenum sr, GLenum dr, GLenum sa, GLenum da)
+{
+        vita_blend_mode = 0;
+        if (sr == GL_CONSTANT_ALPHA && dr == GL_ONE_MINUS_CONSTANT_ALPHA) {
+                vita_blend_mode = 2; sr = GL_SRC_ALPHA; dr = GL_ONE_MINUS_SRC_ALPHA;
+        } else if (sr == GL_CONSTANT_COLOR && dr == GL_ONE_MINUS_CONSTANT_ALPHA) {
+                vita_blend_mode = 3; sr = GL_ONE; dr = GL_ONE_MINUS_SRC_ALPHA;
+        } else if (sr == GL_CONSTANT_COLOR) {
+                vita_blend_mode = 1; sr = GL_ONE;
+        } else if (dr == GL_CONSTANT_COLOR) {
+                vita_blend_mode = 4; dr = GL_SRC_COLOR;
+        }
+        if (sa == GL_CONSTANT_COLOR) {
+                vita_blend_mode = 1; sa = GL_ONE;
+        }
+        glBlendFuncSeparate(sr, dr, sa, da);
+}
+#define glBlendColor vita_glBlendColor
+#define glBlendFuncSeparate vita_glBlendFuncSeparate
+
+
 #ifndef M_PI
 #define M_PI (3.14159265358979323846)
 #endif
@@ -35,6 +74,9 @@ struct copy_shader {
 	GLint color;
 	GLint threshold;
 	GLint threshold2;
+	GLint bconst; // Vita: emulated constant blend factor
+	GLint bmode;
+	GLint tex_size; // Vita: replaces textureSize()
 };
 
 struct copy_data {
@@ -77,6 +119,7 @@ static struct copy_shader hitbox_noblend_shader;
 static struct copy_shader amap_saturate_shader;
 static struct copy_shader blend_rmap_color_shader;
 static struct copy_shader dilate_shader;
+static struct copy_shader copy_const_shader;
 
 static void prepare_copy_shader(struct gfx_render_job *job, void *data)
 {
@@ -88,6 +131,9 @@ static void prepare_copy_shader(struct gfx_render_job *job, void *data)
 	glUniform4f(s->color, d->r, d->g, d->b, d->a);
 	glUniform1f(s->threshold, d->threshold);
 	glUniform1f(s->threshold2, d->threshold2);
+	glUniform4f(s->bconst, vita_bc[0], vita_bc[1], vita_bc[2], vita_bc[3]);
+	glUniform1f(s->bmode, (GLfloat)vita_blend_mode);
+	glUniform2f(s->tex_size, vita_tex_w, vita_tex_h);
 }
 
 static void load_copy_shader(struct copy_shader *s, const char *v_path, const char *f_path)
@@ -98,6 +144,9 @@ static void load_copy_shader(struct copy_shader *s, const char *v_path, const ch
 	s->color = glGetUniformLocation(s->s.program, "color");
 	s->threshold = glGetUniformLocation(s->s.program, "threshold");
 	s->threshold2 = glGetUniformLocation(s->s.program, "threshold2");
+	s->bconst = glGetUniformLocation(s->s.program, "bconst");
+	s->bmode = glGetUniformLocation(s->s.program, "bmode");
+	s->tex_size = glGetUniformLocation(s->s.program, "vita_tex_size");
 	s->s.prepare = prepare_copy_shader;
 }
 
@@ -159,10 +208,21 @@ void gfx_draw_init(void)
 
 	// shader that dilates every pixel (for bold/outline text rendering)
 	load_copy_shader(&dilate_shader, "shaders/render.v.glsl", "shaders/dilate.f.glsl");
+
+	// Vita: copy shader that applies an emulated constant blend factor
+	load_copy_shader(&copy_const_shader, "shaders/render.v.glsl", "shaders/copy_const.f.glsl");
 }
 
 static void run_draw_shader(Shader *s, Texture *dst, Texture *src, mat4 mw_transform, mat4 wv_transform, struct copy_data *data)
 {
+        if (vita_blend_mode) {
+                if (s == &copy_shader.s)
+                        s = &copy_const_shader.s;
+                else
+                        fprintf(stderr, "draw: constant blend used with an unsupported shader\n");
+        }
+	vita_tex_w = src ? src->w : 0;
+	vita_tex_h = src ? src->h : 0;
 	GLuint fbo = gfx_set_framebuffer(GL_DRAW_FRAMEBUFFER, dst, data->vpx, data->vpy, data->vpw, data->vph);
 
 	struct gfx_render_job job = {

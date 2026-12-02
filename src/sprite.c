@@ -115,6 +115,12 @@ static void prepare_chipmunk_shader(struct gfx_render_job *job, void *data)
 
 	glUniform2f(s->bot_left, r.x, r.y);
 	glUniform2f(s->top_right, r.x + r.w, r.y + r.h);
+	{ /* Vita: parts.f.glsl uses vita_tex_size instead of textureSize() */
+		struct texture *vt = (sp->text.texture.handle && job->texture == sp->text.texture.handle)
+			? &sp->text.texture : &sp->texture;
+		glUniform2f(glGetUniformLocation(job->shader->program, "vita_tex_size"),
+			(GLfloat)vt->w, (GLfloat)vt->h);
+	}
 }
 
 void sprite_init_sact(void)
