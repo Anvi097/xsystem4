@@ -7,7 +7,7 @@
 set -e -o pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="${1:-$REPO/../xsystem4-test.vpk}"
-TITLE="${VITA_TITLE:-Rance 01: The Quest for Hikari}"
+TITLE="${VITA_TITLE:-Rance 01: Quest for Hikari}"
 TITLE_ID="${VITA_TITLE_ID:-XSRN00001}"
 APP_VER="${VITA_APP_VER:-01.00}"
 : "${VITASDK:=/usr/local/vitasdk}"

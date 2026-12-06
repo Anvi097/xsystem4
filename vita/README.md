@@ -1,9 +1,9 @@
-Rance 01: The Quest for Hikari — PS Vita port (xsystem4)
-=========================================================
+Rance 01: Quest for Hikari — PS Vita port (xsystem4)
+====================================================
 
 An unofficial PS Vita port of [xsystem4](https://github.com/nunuhara/xsystem4),
 an open-source implementation of AliceSoft's System 4 engine, made to play
-**Rance 01: The Quest for Hikari**.
+**Rance 01: Quest for Hikari**.
 
 This is a fan project. It is not made, endorsed or supported by AliceSoft or
 MangaGamer. **No game files are included.** You need your own copy of the game.
@@ -12,7 +12,7 @@ Requirements
 ------------
 
 * A PS Vita or PS TV with HENkaku/Ensō (or any setup that installs VPKs).
-* Your own copy of **Rance 01: The Quest for Hikari**. Tested with the GOG
+* Your own copy of **Rance 01: Quest for Hikari**. Tested with the GOG
   English release.
 
 Installation
