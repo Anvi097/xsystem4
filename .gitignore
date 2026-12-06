@@ -3,3 +3,5 @@ build
 .dir-locals.el
 /subprojects/cglm
 /build-vita*/
+# LiveArea art: kept local, not distributed
+/vita/sce_sys/
