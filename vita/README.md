@@ -18,11 +18,23 @@ Requirements
 Installation
 ------------
 
-1. Install the VPK with VitaShell.
-2. Copy the contents of the game's install folder (the folder with
-   `Rance01.ain`, `Rance01CG.afa`, `Rance01Font.fnl`, ...) to
-   `ux0:data/rance01/` on the Vita.
-3. Start the game from its bubble.
+1. **Find the game on your PC.** Open the folder where Rance 01 is
+   installed. In GOG Galaxy: open the game's page, click the settings button
+   next to *Play*, then *Manage installation → Show folder*. It is the
+   folder with `Rance01.exe` in it.
+2. **Connect your Vita.** Open VitaShell and press *Select* to connect by
+   USB (or use its FTP mode).
+3. **Make the game folder.** On the Vita's memory card, open the `data`
+   folder and create a new folder named `rance01`.
+4. **Copy the game.** Copy *everything* from the game folder on your PC
+   into `rance01` (about 600 MB). Extra Windows files are fine.
+5. **Install the VPK.** Copy the `.vpk` file to the Vita and install it
+   with VitaShell.
+6. **Play.** Start the game from its bubble.
+
+> **Common mistake:** the game files must be *directly* inside `rance01`,
+> not in a folder inside it. `data/rance01/Rance01.exe` is right;
+> `data/rance01/Rance 01/Rance01.exe` will not work.
 
 The first start takes about 15 seconds longer than later ones: the shaders
 are compiled once and kept in `ux0:data/xsystem4/shaders/`.
