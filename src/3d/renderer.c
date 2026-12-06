@@ -1454,6 +1454,10 @@ void RE_render(struct sact_sprite *sp)
 	glUseProgram(0);
 	glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
 	gfx_reset_framebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+#ifdef __vita__
+	extern void vita_fbo_drop(GLuint tex); // it had our depth buffer attached
+	vita_fbo_drop(texture->handle);
+#endif
 	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 }
 

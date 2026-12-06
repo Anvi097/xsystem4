@@ -222,8 +222,49 @@ void key_clear_flag(bool no_ctrl)
 	}
 }
 
+#ifdef __vita__
+#include <psp2/ctrl.h>
+/*
+ * Vita: there is no real mouse. The pointer is virtual, kept in game
+ * coordinates: the left stick moves it, a touch puts it under the finger,
+ * and gfx_swap draws a small cursor while the stick is in use.
+ */
+#define VITA_SCREEN_W 960
+#define VITA_SCREEN_H 544
+static float vita_mx = -1, vita_my = -1;
+static float vita_finger_x, vita_finger_y; // last front-touch position, screen pixels
+static bool vita_cursor_visible = true;
+static bool vita_dpad_free; // the held D-pad direction moves the cursor freely
+void vita_zoom_follow(float x, float y);
+void vita_zoom_cycle(void);
+bool vita_nav_find(int dx, int dy, int *x, int *y);
+
+static void vita_cursor_init(void)
+{
+	if (vita_mx < 0) {
+		vita_mx = sdl.w / 2;
+		vita_my = sdl.h / 2;
+	}
+}
+
+bool vita_cursor_get(int *x, int *y)
+{
+	if (!vita_cursor_visible)
+		return false;
+	*x = (int)vita_mx;
+	*y = (int)vita_my;
+	return true;
+}
+#endif
+
 void mouse_get_pos(int *x, int *y)
 {
+#ifdef __vita__
+	vita_cursor_init();
+	*x = (int)vita_mx;
+	*y = (int)vita_my;
+	return;
+#endif
 	int wx, wy;
 	SDL_PumpEvents();
 	SDL_GetMouseState(&wx, &wy);
@@ -233,6 +274,12 @@ void mouse_get_pos(int *x, int *y)
 
 void mouse_set_pos(int x, int y)
 {
+#ifdef __vita__
+	vita_mx = x;
+	vita_my = y;
+	vita_zoom_follow(vita_mx, vita_my);
+	return;
+#endif
 	int wx = x * sdl.viewport.w / sdl.w + sdl.viewport.x;
 	int wy = y * sdl.viewport.h / sdl.h + sdl.viewport.y;
 	SDL_WarpMouseInWindow(sdl.window, wx, wy);
@@ -287,6 +334,12 @@ static void synthetic_mouse_event(SDL_MouseButtonEvent *e)
 	if (e->state == SDL_PRESSED) {
 		// Touch outside the viewport is treated as right-click.
 		SDL_Point p = { .x = e->x, .y = e->y };
+#ifdef __vita__
+		// SDL's touch-mouse coordinates are in window units (the game's
+		// resolution), not screen pixels; use the finger position instead.
+		p.x = (int)vita_finger_x;
+		p.y = (int)vita_finger_y;
+#endif
 		if (SDL_PointInRect(&p, &sdl.viewport))
 			key_state[VK_LBUTTON] = true;
 		else
@@ -555,6 +608,237 @@ void clear_key_handler(void)
 	key_handler = NULL;
 }
 
+#ifdef __vita__
+static void vita_key(enum sact_keycode code, bool pressed)
+{
+	key_state[code] = pressed;
+	if (pressed && key_handler && code != VK_LBUTTON && code != VK_RBUTTON)
+		key_handler(code);
+}
+
+// Vita button -> key/mouse button. Edit this table to change the layout.
+static const struct { unsigned button; enum sact_keycode code; } vita_buttons[] = {
+	{ SCE_CTRL_CROSS,    VK_LBUTTON }, // left click: advance text, confirm
+	{ SCE_CTRL_CIRCLE,   VK_LBUTTON }, // same as X
+	{ SCE_CTRL_TRIANGLE, VK_RBUTTON }, // right click: menu, cancel
+	{ SCE_CTRL_SQUARE,   VK_RBUTTON }, // same as Triangle
+	{ SCE_CTRL_START,    VK_ESCAPE },
+	// D-pad Up only moves the cursor: as the Up key it opened the backlog
+	{ SCE_CTRL_DOWN,     VK_DOWN },
+	{ SCE_CTRL_LEFT,     VK_LEFT },
+	{ SCE_CTRL_RIGHT,    VK_RIGHT },
+};
+
+#define VITA_STICK_DEADZONE 28
+
+static float vita_stick_axis(int v)
+{
+	v -= 128;
+	if (abs(v) <= VITA_STICK_DEADZONE)
+		return 0.0f;
+	float f = (float)(abs(v) - VITA_STICK_DEADZONE) / (127 - VITA_STICK_DEADZONE);
+	if (f > 1.0f)
+		f = 1.0f;
+	f *= f; // finer control near the centre
+	return v < 0 ? -f : f;
+}
+
+// Left stick (or D-pad) moves the cursor.
+static void vita_move_cursor(const SceCtrlData *pad)
+{
+	static uint32_t last_ticks;
+	const unsigned buttons = pad->buttons;
+	uint32_t now = SDL_GetTicks();
+	uint32_t dt = last_ticks ? now - last_ticks : 0;
+	last_ticks = now;
+	if (dt > 100)
+		dt = 100;
+	float fx = vita_stick_axis(pad->lx);
+	float fy = vita_stick_axis(pad->ly);
+	// The D-pad jumps between buttons (vita_dpad). Where there is nothing to
+	// jump to, it moves the cursor like the stick.
+	if (vita_dpad_free) {
+		if (buttons & SCE_CTRL_LEFT)
+			fx = -0.6f;
+		if (buttons & SCE_CTRL_RIGHT)
+			fx = 0.6f;
+		if (buttons & SCE_CTRL_UP)
+			fy = -0.6f;
+		if (buttons & SCE_CTRL_DOWN)
+			fy = 0.6f;
+	}
+	if (fx != 0.0f || fy != 0.0f) {
+		float speed = sdl.w * 0.8f; // game pixels per second at full tilt
+		vita_cursor_init();
+		vita_mx += fx * speed * dt / 1000.0f;
+		vita_my += fy * speed * dt / 1000.0f;
+		vita_mx = vita_mx < 0 ? 0 : (vita_mx > sdl.w - 1 ? sdl.w - 1 : vita_mx);
+		vita_my = vita_my < 0 ? 0 : (vita_my > sdl.h - 1 ? sdl.h - 1 : vita_my);
+		vita_cursor_visible = true;
+		vita_zoom_follow(vita_mx, vita_my);
+	}
+}
+
+#define VITA_DPAD (SCE_CTRL_LEFT | SCE_CTRL_RIGHT | SCE_CTRL_UP | SCE_CTRL_DOWN)
+
+// D-pad: jump to the next clickable thing in that direction, repeating while held.
+static void vita_dpad(unsigned buttons, unsigned pressed)
+{
+	static bool jumping;
+	static uint32_t next;
+	uint32_t now = SDL_GetTicks();
+	if (!(buttons & VITA_DPAD)) {
+		jumping = false;
+		vita_dpad_free = false;
+		return;
+	}
+	bool first = pressed & VITA_DPAD;
+	if (!first && (!jumping || (int32_t)(now - next) < 0))
+		return;
+	unsigned b = first ? pressed : buttons;
+	int dx = 0, dy = 0;
+	if (b & SCE_CTRL_LEFT) dx = -1;
+	else if (b & SCE_CTRL_RIGHT) dx = 1;
+	else if (b & SCE_CTRL_UP) dy = -1;
+	else dy = 1;
+	vita_cursor_init();
+	int x = (int)vita_mx, y = (int)vita_my;
+	if (vita_nav_find(dx, dy, &x, &y)) {
+		vita_mx = x;
+		vita_my = y;
+		vita_cursor_visible = true;
+		vita_zoom_follow(vita_mx, vita_my);
+		jumping = true;
+		vita_dpad_free = false;
+	} else if (first) {
+		jumping = false;
+		vita_dpad_free = true;
+	}
+	next = now + (first ? 350 : 140);
+}
+
+// Only the cursor, for vita_load_tick: the game must not see input while loading.
+void vita_poll_cursor(void)
+{
+	SceCtrlData pad;
+	if (sceCtrlPeekBufferPositive(0, &pad, 1) >= 0)
+		vita_move_cursor(&pad);
+}
+
+static void vita_poll_controls(void)
+{
+	static bool initialized;
+	static unsigned prev_buttons;
+
+	if (!initialized) {
+		sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
+		initialized = true;
+	}
+	SceCtrlData pad;
+	if (sceCtrlPeekBufferPositive(0, &pad, 1) < 0)
+		return;
+
+	unsigned buttons = pad.buttons;
+	unsigned pressed = buttons & ~prev_buttons;
+	unsigned released = prev_buttons & ~buttons;
+	prev_buttons = buttons;
+
+	bool start_combo = (buttons & SCE_CTRL_SELECT) && (pressed & SCE_CTRL_START);
+	if (buttons & SCE_CTRL_SELECT)
+		pressed &= ~SCE_CTRL_START; // Select + Start is for the port, not the game
+	for (unsigned i = 0; i < sizeof(vita_buttons) / sizeof(*vita_buttons); i++) {
+		if (pressed & vita_buttons[i].button) {
+			vita_key(vita_buttons[i].code, true);
+		} else if (released & vita_buttons[i].button) {
+			// keep the key down while another button with the same key is held
+			bool other = false;
+			for (unsigned j = 0; j < sizeof(vita_buttons) / sizeof(*vita_buttons); j++) {
+				if (j != i && vita_buttons[j].code == vita_buttons[i].code
+						&& (buttons & vita_buttons[j].button))
+					other = true;
+			}
+			if (!other)
+				vita_key(vita_buttons[i].code, false);
+		}
+	}
+	// L: mouse wheel up, R: mouse wheel down (message log), repeating
+	// while held. Holding R in a scene skips (Ctrl) as before.
+	{
+		static uint32_t l_next, r_down, r_next;
+		const uint32_t t = SDL_GetTicks();
+		if (pressed & SCE_CTRL_LTRIGGER) {
+			wheel_dir = 1;
+			l_next = t + 400;
+		} else if ((buttons & SCE_CTRL_LTRIGGER) && (int32_t)(t - l_next) >= 0) {
+			wheel_dir = 1;
+			l_next = t + 120;
+		}
+		if (pressed & SCE_CTRL_RTRIGGER) {
+			wheel_dir = -1;
+			r_down = t;
+			r_next = t + 400;
+		} else if (buttons & SCE_CTRL_RTRIGGER) {
+			if (t - r_down >= 400)
+				key_state[VK_CONTROL] = true; // re-asserted every poll
+			if ((int32_t)(t - r_next) >= 0) {
+				wheel_dir = -1;
+				r_next = t + 120;
+			}
+		} else if (released & SCE_CTRL_RTRIGGER) {
+			key_state[VK_CONTROL] = false;
+		}
+	}
+	// Select alone (on release): zoom, for small text.
+	// Select + Start: test mode, in builds made with -DVITA_TEST_MODE.
+	static bool select_combo;
+	if (pressed & SCE_CTRL_SELECT)
+		select_combo = false;
+	if (start_combo) {
+#ifdef VITA_TEST_MODE
+		extern void vita_test_toggle(void);
+		vita_test_toggle();
+#endif
+		select_combo = true;
+	}
+	if ((released & SCE_CTRL_SELECT) && !select_combo)
+		vita_zoom_cycle();
+
+	vita_dpad(buttons, pressed);
+	vita_move_cursor(&pad);
+}
+
+// The touch screens are not used: only the buttons and sticks.
+static bool vita_ignore_event(SDL_Event *e)
+{
+	switch (e->type) {
+	case SDL_FINGERDOWN: case SDL_FINGERUP: case SDL_FINGERMOTION: case SDL_MULTIGESTURE:
+		return true;
+	case SDL_MOUSEBUTTONDOWN: case SDL_MOUSEBUTTONUP:
+		return e->button.which == SDL_TOUCH_MOUSEID;
+	case SDL_MOUSEMOTION:
+		return e->motion.which == SDL_TOUCH_MOUSEID;
+	case SDL_MOUSEWHEEL:
+		return e->wheel.which == SDL_TOUCH_MOUSEID;
+	}
+	return false;
+}
+
+// Front touchscreen: put the cursor under the finger.
+static void vita_touch(SDL_TouchFingerEvent *f)
+{
+	if (f->touchId != SDL_GetTouchDevice(0)) // ignore the rear touchpad
+		return;
+	vita_finger_x = f->x * VITA_SCREEN_W;
+	vita_finger_y = f->y * VITA_SCREEN_H;
+	SDL_Point p = { .x = (int)vita_finger_x, .y = (int)vita_finger_y };
+	if (SDL_PointInRect(&p, &sdl.viewport)) {
+		vita_mx = (vita_finger_x - sdl.viewport.x) * sdl.w / sdl.viewport.w;
+		vita_my = (vita_finger_y - sdl.viewport.y) * sdl.h / sdl.viewport.h;
+	}
+	vita_cursor_visible = false; // no drawn cursor while using touch
+}
+#endif
+
 static void fire_deferred_events(void)
 {
 	uint32_t now = SDL_GetTicks();
@@ -621,6 +905,10 @@ void handle_window_events(void)
 {
 	SDL_Event e;
 	while (SDL_PollEvent(&e)) {
+#ifdef __vita__
+		if (vita_ignore_event(&e))
+			continue;
+#endif
 		switch (e.type) {
 		case SDL_QUIT:
 			vm_exit(0);
@@ -634,10 +922,29 @@ void handle_window_events(void)
 
 void handle_events(void)
 {
+#ifdef __vita__
+	{
+		// The game asks for keys thousands of times a second, and each
+		// call came here. Reading the controls once per 2ms is enough.
+		extern uint64_t sceKernelGetProcessTimeWide(void);
+		static uint64_t last;
+		uint64_t now = sceKernelGetProcessTimeWide();
+		if (now - last < 2000)
+			return;
+		last = now;
+	}
+#endif
 	fire_deferred_events();
+#ifdef __vita__
+	vita_poll_controls();
+#endif
 
 	SDL_Event e;
 	while (SDL_PollEvent(&e)) {
+#ifdef __vita__
+		if (vita_ignore_event(&e))
+			continue;
+#endif
 		switch (e.type) {
 		case SDL_QUIT:
 			vm_exit(0);
@@ -690,6 +997,9 @@ void handle_events(void)
 			wheel_dir = e.wheel.y;
 			break;
 		case SDL_FINGERDOWN:
+#ifdef __vita__
+			vita_touch(&e.tfinger);
+#endif
 			if (SDL_GetNumTouchFingers(e.tfinger.touchId) >= 2) {
 				// The user is about to start a multi-touch gesture.
 				key_state[VK_LBUTTON] = false;
@@ -710,6 +1020,9 @@ void handle_events(void)
 			};
 			break;
 		case SDL_FINGERMOTION:
+#ifdef __vita__
+			vita_touch(&e.tfinger);
+#endif
 			if (SDL_PointInFRect(&(SDL_FPoint){ e.tfinger.x, e.tfinger.y }, &long_touch_finger_rect))
 				break;
 			// Cancel the timer only if Ctrl emulation has not already started.

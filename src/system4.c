@@ -451,15 +451,40 @@ static void error_handler(const char *msg)
 	SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "xsystem4", msg, NULL);
 }
 
+#ifdef __vita__
+// malloc heap. Overrides the one in vita-compat/vita_stubs.c; vitaGL gets the rest.
+unsigned int _newlib_heap_size_user = 128 * 1024 * 1024;
+#endif
+
 int main(int argc, char *argv[])
 {
 	sys_error_handler = error_handler;
 #ifdef __vita__
 	extern int sceIoMkdir(const char *dirname, unsigned int mode);
 	sceIoMkdir("ux0:data/xsystem4", 0777);
+	// keep the logs of the last runs (log_1.txt is the previous one)
+	extern int sceIoRemove(const char *file), sceIoRename(const char *from, const char *to);
+	for (int i = 4; i > 0; i--) {
+		char from[64], to[64];
+		snprintf(to, sizeof to, "ux0:data/xsystem4/log_%d.txt", i);
+		if (i > 1)
+			snprintf(from, sizeof from, "ux0:data/xsystem4/log_%d.txt", i - 1);
+		else
+			snprintf(from, sizeof from, "ux0:data/xsystem4/log.txt");
+		sceIoRemove(to);
+		sceIoRename(from, to);
+	}
 	freopen("ux0:data/xsystem4/log.txt", "w", stderr);
-	setvbuf(stderr, NULL, _IONBF, 0);
+	setvbuf(stderr, NULL, _IOLBF, 1024); // one write per line
 	fprintf(stderr, "xsystem4 starting (build " __DATE__ " " __TIME__ ")\n");
+	extern int scePowerSetArmClockFrequency(int), scePowerSetBusClockFrequency(int);
+	extern int scePowerSetGpuClockFrequency(int), scePowerSetGpuXbarClockFrequency(int);
+	extern int scePowerGetArmClockFrequency(void), scePowerGetGpuClockFrequency(void);
+	scePowerSetArmClockFrequency(444);
+	scePowerSetBusClockFrequency(222);
+	scePowerSetGpuClockFrequency(222);
+	scePowerSetGpuXbarClockFrequency(166);
+	fprintf(stderr, "clocks: cpu %d MHz, gpu %d MHz\n", scePowerGetArmClockFrequency(), scePowerGetGpuClockFrequency());
 #endif
 
 	char *ainfile;

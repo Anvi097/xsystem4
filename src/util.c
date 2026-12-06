@@ -122,6 +122,10 @@ bool is_absolute_path(const char *path)
 #if (defined(_WIN32) || defined(__WIN32__))
 	int i = (isalpha(path[0]) && path[1] == ':') ? 2 : 0;
 	return path[i] == '/' || path[i] == '\\';
+#elif defined(__vita__)
+	// "/..." or "device:..." (e.g. ux0:data/rance01)
+	const char *c = strpbrk(path, ":/");
+	return c && (*c == ':' || c == path);
 #else
 	return path[0] == '/';
 #endif

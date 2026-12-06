@@ -233,6 +233,9 @@ int save_globals(const char *keyname, const char *filename, const char *group_na
 	}
 	free(path);
 
+#ifdef __vita__
+	setvbuf(fp, NULL, _IOFBF, 256 * 1024);
+#endif
 	bool encrypt = !AIN_VERSION_GTE(ain, 6, 0);
 	int compression_level = AIN_VERSION_GTE(ain, 6, 0) ? 1 : 9;
 	enum savefile_error error = gsave_write(save, fp, encrypt, compression_level);

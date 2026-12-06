@@ -185,6 +185,14 @@ int sact_Update(void)
 		gfx_swap();
 		scene_is_dirty = false;
 	}
+#ifdef __vita__
+	else {
+		// The cursor is drawn by gfx_swap: show it moving over a still scene.
+		extern bool vita_needs_present(void);
+		if (vita_needs_present())
+			gfx_swap();
+	}
+#endif
 	return 1;
 }
 
@@ -222,7 +230,13 @@ void sact_QuakeScreen(int amp_x, int amp_y, int time, int key)
 
 	Texture *dst = gfx_main_surface();
 
+#ifdef __vita__
+	// Frames can take longer than 16ms: go by the clock.
+	const uint32_t quake_start = SDL_GetTicks();
+	for (int i = 0; i < time; i = SDL_GetTicks() - quake_start) {
+#else
 	for (int i = 0; i < time; i+= 16) {
+#endif
 		float rate = 1.0f - ((float)i / (float)time);
 		int delta_x = amp_x ? (rand() % amp_x - amp_x/2) * rate : 0;
 		int delta_y = amp_y ? (rand() % amp_y - amp_y/2) * rate : 0;

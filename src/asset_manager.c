@@ -85,6 +85,10 @@ bool asset_manager_load_archive(enum asset_type type, const char *archive_name)
 		return false;
 	if (!assets[type]->load_archive)
 		ERROR("load_archive not supported on this archive type");
+#ifdef __vita__
+	extern void vita_cg_cache_clear(void);
+	vita_cg_cache_clear(); // the new archive may replace CGs
+#endif
 	char *path = gamedir_path(archive_name);
 	bool r = assets[type]->load_archive(assets[type], path);
 	free(path);
@@ -123,23 +127,154 @@ struct archive_data *asset_get_by_name(enum asset_type type, const char *name, i
 	return assets[type]->get_by_name(assets[type], name, id_out);
 }
 
+#ifdef __vita__
+/*
+ * Recently decoded CGs. Decoding takes about 20ms for a larger image, and some
+ * screens (e.g. save/load) use the same few images for every entry.
+ */
+#define CG_CACHE_SLOTS 64
+#define CG_CACHE_MAX_ENTRY (4 * 1024 * 1024)
+#define CG_CACHE_MAX_TOTAL (16 * 1024 * 1024)
+static struct cg_cache_entry {
+	char *key;
+	struct cg cg;
+	int id;
+	unsigned used;
+} cg_cache[CG_CACHE_SLOTS];
+static size_t cg_cache_total;
+static unsigned cg_cache_clock;
+
+static size_t cg_data_size(const struct cg *cg)
+{
+	return (size_t)cg->metrics.w * cg->metrics.h * 4;
+}
+
+static void cg_cache_drop(struct cg_cache_entry *e)
+{
+	if (!e->key)
+		return;
+	cg_cache_total -= cg_data_size(&e->cg);
+	free(e->key);
+	free(e->cg.pixels);
+	memset(e, 0, sizeof(*e));
+}
+
+static void cg_cache_clear(void)
+{
+	for (int i = 0; i < CG_CACHE_SLOTS; i++)
+		cg_cache_drop(&cg_cache[i]);
+}
+
+static struct cg *cg_cache_get(const char *key, int *id_out)
+{
+	for (int i = 0; i < CG_CACHE_SLOTS; i++) {
+		struct cg_cache_entry *e = &cg_cache[i];
+		if (!e->key || strcmp(e->key, key))
+			continue;
+		void *pixels = malloc(cg_data_size(&e->cg));
+		if (!pixels)
+			return NULL;
+		struct cg *cg = xmalloc(sizeof(struct cg));
+		*cg = e->cg;
+		cg->pixels = pixels;
+		memcpy(pixels, e->cg.pixels, cg_data_size(cg));
+		e->used = ++cg_cache_clock;
+		if (id_out)
+			*id_out = e->id;
+		return cg;
+	}
+	return NULL;
+}
+
+static void cg_cache_put(const char *key, const struct cg *cg, int id)
+{
+	size_t size = cg_data_size(cg);
+	if (!cg->pixels || !size || size > CG_CACHE_MAX_ENTRY)
+		return;
+	struct cg_cache_entry *slot, *oldest;
+	for (;;) {
+		slot = oldest = NULL;
+		for (int i = 0; i < CG_CACHE_SLOTS; i++) {
+			struct cg_cache_entry *e = &cg_cache[i];
+			if (!e->key)
+				slot = e;
+			else if (!oldest || e->used < oldest->used)
+				oldest = e;
+		}
+		if (slot && cg_cache_total + size <= CG_CACHE_MAX_TOTAL)
+			break;
+		cg_cache_drop(oldest);
+	}
+	void *pixels = malloc(size);
+	if (!pixels) {
+		cg_cache_clear();
+		return;
+	}
+	memcpy(pixels, cg->pixels, size);
+	slot->key = xstrdup(key);
+	slot->cg = *cg;
+	slot->cg.pixels = pixels;
+	slot->id = id;
+	slot->used = ++cg_cache_clock;
+	cg_cache_total += size;
+}
+
+void vita_load_tick(void);
+#endif
+
 struct cg *asset_cg_load(int id)
 {
-	struct archive_data *data = asset_get(ASSET_CG, id);
+#ifdef __vita__
+	char key[32];
+	snprintf(key, sizeof(key), "\n%d", id); // cannot be a CG name
+	struct cg *cached = cg_cache_get(key, NULL);
+	if (cached)
+		return cached;
+#endif
+	struct archive_data *data;
+	data = asset_get(ASSET_CG, id);
 	if (!data)
 		return NULL;
-	struct cg *cg = cg_load_data(data);
+	struct cg *cg;
+	cg = cg_load_data(data);
 	archive_free_data(data);
+#ifdef __vita__
+	if (cg)
+		cg_cache_put(key, cg, id);
+	vita_load_tick();
+#endif
 	return cg;
 }
 
+#ifdef __vita__
+void vita_cg_cache_clear(void)
+{
+	cg_cache_clear();
+}
+#endif
+
 struct cg *asset_cg_load_by_name(const char *name, int *id_out)
 {
-	struct archive_data *data = asset_get_by_name(ASSET_CG, name, id_out);
+#ifdef __vita__
+	int id = 0;
+	struct cg *cached = cg_cache_get(name, id_out);
+	if (cached)
+		return cached;
+	if (!id_out)
+		id_out = &id;
+#endif
+	struct archive_data *data;
+	data = asset_get_by_name(ASSET_CG, name, id_out);
 	if (!data)
 		return NULL;
-	struct cg *cg = cg_load_data(data);
+	struct cg *cg;
+	cg = cg_load_data(data);
 	archive_free_data(data);
+#ifdef __vita__
+	if (cg)
+		cg_cache_put(name, cg, *id_out);
+	vita_load_tick();
+#endif
 	return cg;
 }
 
@@ -195,6 +330,10 @@ static bool afa_load_archive(struct asset_manager *_manager, const char *name)
 		}
 	}
 
+#ifdef __vita__
+	if (ar->f)
+		setvbuf(ar->f, NULL, _IONBF, 0); // see afa_init
+#endif
 	for (int i = MAX_ARCHIVES - 1; i > 0; i--) {
 		manager->archives[i] = manager->archives[i-1];
 	}
@@ -296,6 +435,12 @@ static void afa_init(enum asset_type type, char *file)
 	struct afa_archive *ar = afa_open(file, MMAP_IF_64BIT, &error);
 	if (!ar)
 		ERROR("Failed to open AFA file: %s", archive_strerror(error));
+#ifdef __vita__
+	// Files are read whole, after a seek. Unbuffered, newlib does that with
+	// one system call instead of one per buffer.
+	if (ar->f)
+		setvbuf(ar->f, NULL, _IONBF, 0);
+#endif
 
 	struct asset_manager_afa *manager = xcalloc(1, sizeof(struct asset_manager_afa));
 	manager->manager.load_archive = afa_load_archive;

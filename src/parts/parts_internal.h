@@ -250,6 +250,9 @@ struct parts_cp_op {
 struct parts_construction_process {
 	struct parts_common common;
 	TAILQ_HEAD(, parts_cp_op) ops;
+#ifdef __vita__
+	bool vita_scaled; // drawn with a bigger font by the port
+#endif
 };
 
 enum parts_flash_blend_mode {

@@ -75,6 +75,10 @@ void scene_unregister_sprite(struct sprite *sp)
 
 void scene_render(void)
 {
+#ifdef __vita__
+	extern int vita_in_render;
+	vita_in_render++;
+#endif
 	gfx_clear();
 	if (wp.handle) {
 		Rectangle r = RECT(0, 0, wp.w, wp.h);
@@ -88,6 +92,9 @@ void scene_render(void)
 		else
 			WARNING("sprite in scene without render function");
 	}
+#ifdef __vita__
+	vita_in_render--;
+#endif
 }
 
 int scene_set_wp(int cg_no) {

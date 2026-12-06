@@ -395,6 +395,79 @@ static int _function_call(int fno, int return_address)
 	return slot;
 }
 
+#ifdef __vita__
+/*
+ * Test mode (Select + Start on the Vita): the player takes no damage and
+ * deals 10x damage. The game's files are not changed: the engine adjusts
+ * the arguments and return values of a few of the game's functions while
+ * it runs. Functions that are missing or have another signature are left
+ * alone.
+ */
+bool vita_test_mode;
+static int vita_fn_damage_to_player = -2, vita_fn_damage_to_enemy = -2;
+static int vita_fn_add_hp = -2, vita_fn_dec_hp = -2;
+
+static int vita_find_function(const char *name, int ret_type, int min_args)
+{
+	for (int i = 0; i < ain->nr_functions; i++) {
+		struct ain_function *f = &ain->functions[i];
+		if (strcmp(f->name, name))
+			continue;
+		bool ok = (ret_type < 0 || f->return_type.data == ret_type) && f->nr_args >= min_args
+			&& (min_args == 0 || f->vars[0].type.data == AIN_INT);
+		fprintf(stderr, "vita-test %s: function %d, returns %d, %d args%s\n", name, i,
+			f->return_type.data, f->nr_args, ok ? "" : " (not used: unexpected signature)");
+		return ok ? i : -1;
+	}
+	fprintf(stderr, "vita-test %s: not found\n", name);
+	return -1;
+}
+
+static void vita_test_init(void)
+{
+	if (vita_fn_add_hp != -2)
+		return;
+	vita_fn_damage_to_player = vita_find_function("SceneBattle@calcDamageToPlayer", AIN_STRUCT, 0);
+	vita_fn_damage_to_enemy = vita_find_function("SceneBattle@calcDamageToEnemy", AIN_STRUCT, 0);
+	vita_fn_add_hp = vita_find_function("Player@addHp", -1, 1);
+	vita_fn_dec_hp = vita_find_function("SceneBattle@decHp", -1, 0);
+}
+
+void vita_test_toggle(void)
+{
+	vita_test_init();
+	vita_test_mode = !vita_test_mode;
+	fprintf(stderr, "vita-test mode %s\n", vita_test_mode ? "ON" : "OFF");
+}
+
+// called after the arguments are in the new function's local page
+static void vita_test_on_call(int fno, struct page *locals)
+{
+	if (fno == vita_fn_add_hp && locals->values[0].i < 0) {
+		locals->values[0].i = 0; // no HP loss outside battle either
+	}
+}
+
+// called before RETURN, with the return value on top of the stack
+static void vita_test_on_return(int fno)
+{
+	if (fno != vita_fn_damage_to_player && fno != vita_fn_damage_to_enemy)
+		return;
+	// the return value is a DamageInfomation struct page: [0] damage, [1] isCritical
+	int slot = stack[stack_ptr - 1].i;
+	if (slot <= 0 || (size_t)slot >= heap_size || !heap[slot].page
+			|| heap[slot].page->nr_vars < 2)
+		return;
+	struct page *p = heap[slot].page;
+	if (fno == vita_fn_damage_to_player) {
+		p->values[0].i = 0;
+	} else {
+		p->values[0].i = 9999; // maximum damage
+		p->values[1].i = 1;    // shown as a critical hit
+	}
+}
+#endif
+
 static void function_call(int fno, int return_address)
 {
 	int slot = _function_call(fno, return_address);
@@ -411,6 +484,10 @@ static void function_call(int fno, int return_address)
 			break;
 		}
 	}
+#ifdef __vita__
+	if (unlikely(vita_test_mode))
+		vita_test_on_call(fno, heap[slot].page);
+#endif
 }
 
 static void method_call(int fno, int return_address)
@@ -1033,6 +1110,10 @@ static enum opcode execute_instruction(enum opcode opcode)
 		break;
 	}
 	case RETURN: {
+#ifdef __vita__
+		if (unlikely(vita_test_mode) && call_stack_ptr > 0)
+			vita_test_on_return(call_stack[call_stack_ptr-1].fno);
+#endif
 		function_return();
 		break;
 	}
@@ -2384,6 +2465,14 @@ static void vm_execute(void)
 		if (unlikely(instr_ptr >= ain->code_size)) {
 			VM_ERROR("Illegal instruction pointer: 0x%08lX", instr_ptr);
 		}
+#ifdef __vita__
+		{
+			extern void vita_idle_tick(void);
+			static unsigned count;
+			if (unlikely(!(++count & 0xffff)))
+				vita_idle_tick();
+		}
+#endif
 		opcode = get_opcode(instr_ptr);
 		opcode = execute_instruction(opcode);
 		instr_ptr += instructions[opcode].ip_inc;

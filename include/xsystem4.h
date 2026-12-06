@@ -70,8 +70,19 @@ void indent_message(int indent, const char *fmt, ...);
 
 void log_message(const char *log, const char *fmt, ...);
 
+#ifdef __vita__
+// Some are called every frame, and the log is on the slow memory card.
+#define UNIMPLEMENTED(fmt, ...) do { \
+		static int nr_logged; \
+		if (nr_logged < 3) { \
+			nr_logged++; \
+			sys_warning("unimplemented: %s" fmt "\n", __func__, ##__VA_ARGS__); \
+		} \
+	} while (0)
+#else
 #define UNIMPLEMENTED(fmt, ...) \
 	sys_warning("unimplemented: %s" fmt "\n", __func__, ##__VA_ARGS__)
+#endif
 
 bool is_absolute_path(const char *path);
 char *unix_path(const char *path);

@@ -358,6 +358,15 @@ void hll_call(int libno, int fno)
 	union vm_value r;
 #ifdef TRACE_HLL
 	trace_hll_call(&ain->libraries[libno], f, fun, &r, args);
+#elif defined(__vita__)
+	{
+		// keep the cursor moving while the game is busy
+		extern void vita_idle_tick(void);
+		static unsigned calls;
+		if (!(++calls & 31))
+			vita_idle_tick();
+		ffi_call(&fun->cif, (void*)fun->fun, &r, args);
+	}
 #else
 	ffi_call(&fun->cif, (void*)fun->fun, &r, args);
 #endif

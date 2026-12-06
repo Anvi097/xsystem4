@@ -415,6 +415,10 @@ static void dungeon_render(struct sact_sprite *sp)
 	glDisable(GL_CULL_FACE);
 	glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
 	gfx_reset_framebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+#ifdef __vita__
+	extern void vita_fbo_drop(GLuint tex); // it had our depth buffer attached
+	vita_fbo_drop(ctx->texture.handle);
+#endif
 
 	dungeon_renderer_run_post_processing(ctx->renderer, &ctx->texture, sprite_get_texture(sp));
 	sprite_dirty(sp);

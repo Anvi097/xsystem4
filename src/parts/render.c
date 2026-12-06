@@ -16,6 +16,9 @@
 
 #include <limits.h>
 #include <math.h>
+#include <string.h>
+#include "system4/string.h"
+#include "system4/utfsjis.h"
 #include <assert.h>
 #include <cglm/cglm.h>
 
@@ -45,6 +48,306 @@ static struct {
 	GLint inv_clipper_transform;
 } parts_shader;
 
+#ifdef __vita__
+/*
+ * Most parts draw a whole texture without a clipper. The full shader's
+ * rectangle test, discard and branches are expensive on the Vita's GPU, so
+ * those draws use a plain one.
+ */
+static struct {
+	struct shader shader;
+	GLint blend_rate;
+	GLint add_color;
+	GLint multiply_color;
+} parts_fast_shader;
+/*
+ * Port-only: the side command buttons (Look/Talk/Touch/...) and the MENU
+ * button are small on the Vita's screen. They are drawn and hit-tested
+ * larger. The game's files are not changed.
+ */
+static bool vita_name_starts(struct string *name, const char *prefix)
+{
+	size_t n = strlen(prefix);
+	return name && (size_t)name->size >= n && !memcmp(name->text, prefix, n);
+}
+
+/*
+ * p' = p * s + t for a part the port draws bigger or moves.
+ * - MENU button: 1.5x, growing up and to the right.
+ * - Command screen (while its side icons are on the screen): the layer of
+ *   the side icons (z 9100-9199) is enlarged 1.25x about the top-left icon,
+ *   so the icons grow without overlapping; the sub-menus next to them move
+ *   with their icon but keep their size.
+ */
+#define VITA_LINE_SPREAD 1.4f
+/*
+ * Is PARTS one of several enlarged text lines (same parent) that are closer
+ * together than their new height? If so, return the top line's position.
+ */
+static bool vita_text_group_top(struct parts *parts, float *top)
+{
+	struct parts *c;
+	float ys[32], hs[32];
+	int n = 0;
+	float t = parts->global.pos.y; // the bottom line, despite the name
+	PARTS_FOREACH_CHILD(c, parts->parent) {
+		if (n >= 32 || !parts_is_visible(c))
+			continue;
+		struct parts_sprite *sp = &c->sprites[c->state];
+		if (sp->type != PARTS_SPRITE_CONSTRUCTION_PROCESS || !sp->cproc.vita_scaled)
+			continue;
+		ys[n] = c->global.pos.y;
+		hs[n] = sp->common.h;
+		if (ys[n] > t)
+			t = ys[n];
+		n++;
+	}
+	bool close = false;
+	for (int i = 0; i < n && !close; i++) {
+		for (int j = i + 1; j < n; j++) {
+			float dy = fabsf(ys[i] - ys[j]);
+			if (dy > 0.5f && dy < (hs[i] > hs[j] ? hs[i] : hs[j])) {
+				close = true;
+				break;
+			}
+		}
+	}
+	*top = t;
+	return close;
+}
+
+// top of the sub-menu next to the side icons (checked once per millisecond)
+static int vita_submenu_top(void)
+{
+	static uint32_t when;
+	static int top;
+	uint32_t now = SDL_GetTicks();
+	if (now == when)
+		return top;
+	when = now;
+	top = 100000;
+	struct parts *p;
+	PARTS_LIST_FOREACH(p) {
+		if (p->global.z >= 9100 && p->global.z < 9200 && p->global.pos.x >= 100
+				&& p->global.pos.x < 800 && p->global.pos.y >= 100
+				&& p->global.pos.y < top && parts_is_visible(p))
+			top = p->global.pos.y;
+	}
+	return top;
+}
+
+static Rectangle vita_part_rect(struct parts *parts)
+{
+	Rectangle r = parts->sprites[PARTS_STATE_DEFAULT].common.hitbox;
+	if (parts->parent) {
+		r.x += parts->parent->global.pos.x;
+		r.y += parts->parent->global.pos.y;
+	}
+	return r;
+}
+
+/*
+ * Parts the port draws bigger or moves are remembered for a moment, so a
+ * highlight drawn as a separate part over one of them (the orange box of the
+ * MENU button or of a menu entry) gets the same transform.
+ */
+#define VITA_ANCHORS 48
+static struct {
+	struct parts *p; // compared only, never dereferenced
+	Rectangle r;
+	float s, tx, ty;
+	uint32_t t;
+} vita_anchor[VITA_ANCHORS];
+static uint32_t vita_anchor_last;
+
+static bool vita_anchor_note(struct parts *p, Rectangle r, float *s, float *tx, float *ty,
+		float ks, float ktx, float kty)
+{
+	uint32_t now = SDL_GetTicks();
+	int slot = -1;
+	for (int i = 0; i < VITA_ANCHORS; i++) {
+		if (vita_anchor[i].p == p) {
+			slot = i;
+			break;
+		}
+	}
+	if (slot < 0) {
+		slot = 0;
+		for (int i = 1; i < VITA_ANCHORS; i++) {
+			if ((int32_t)(vita_anchor[i].t - vita_anchor[slot].t) < 0)
+				slot = i;
+		}
+	}
+	vita_anchor[slot].p = p;
+	vita_anchor[slot].r = r;
+	vita_anchor[slot].s = ks;
+	vita_anchor[slot].tx = ktx;
+	vita_anchor[slot].ty = kty;
+	vita_anchor[slot].t = now;
+	vita_anchor_last = now;
+	*s = ks;
+	*tx = ktx;
+	*ty = kty;
+	return true;
+}
+
+static bool vita_anchor_follow(struct parts *parts, float *s, float *tx, float *ty)
+{
+	uint32_t now = SDL_GetTicks();
+	if (now - vita_anchor_last > 200)
+		return false;
+	Rectangle r = vita_part_rect(parts);
+	if (r.w <= 0 || r.h <= 0)
+		return false;
+	const float cx = r.x + r.w / 2.0f, cy = r.y + r.h / 2.0f;
+	for (int i = 0; i < VITA_ANCHORS; i++) {
+		if (!vita_anchor[i].p || vita_anchor[i].p == parts || now - vita_anchor[i].t > 200)
+			continue;
+		Rectangle a = vita_anchor[i].r;
+		if (cx < a.x || cx >= a.x + a.w || cy < a.y || cy >= a.y + a.h)
+			continue;
+		if (r.w > a.w * 1.6f || r.h > a.h * 1.6f || r.w * 2.5f < a.w || r.h * 2.5f < a.h)
+			continue;
+		*s = vita_anchor[i].s;
+		*tx = vita_anchor[i].tx;
+		*ty = vita_anchor[i].ty;
+		return true;
+	}
+	return false;
+}
+
+static bool vita_scale_about(float k, float ax, float ay, float *s, float *tx, float *ty)
+{
+	*s = k;
+	*tx = ax * (1 - k);
+	*ty = ay * (1 - k);
+	return true;
+}
+
+static char *vita_sjis_place_tag, *vita_sjis_place_area;
+
+// a town map place: its name tag or its area (see vita_nav_find)
+bool vita_parts_is_place(struct parts *parts)
+{
+	struct parts_sprite *sp = &parts->sprites[PARTS_STATE_DEFAULT];
+	return vita_sjis_place_tag && sp->type == PARTS_SPRITE_CG && sp->cg.name
+		&& (vita_name_starts(sp->cg.name, vita_sjis_place_tag)
+			|| vita_name_starts(sp->cg.name, vita_sjis_place_area));
+}
+
+bool vita_parts_xform(struct parts *parts, float *s, float *tx, float *ty)
+{
+	static char *icon, *menu, *place, *clock, *status, *msgwin, *chips;
+	static int chips_base_len;
+	static float chips_cx = -1, chips_cy = -1;
+	static uint32_t icons_seen, status_seen, msgwin_seen;
+	static struct parts *status_parent;
+	static Rectangle msgwin_r;
+	if (!icon) {
+		place = utf2sjis("システム／ダンジョン／名前／", 0);
+		icon = utf2sjis("システム／ボタン／選択肢／", 0);
+		menu = utf2sjis("システム／ボタン／メニュー", 0);
+		clock = utf2sjis("システム／時計／", 0);
+		status = utf2sjis("システム／ステータス／下地", 0);
+		msgwin = utf2sjis("システム／メッセージウィンドウ", 0);
+		chips = utf2sjis("システム／チップインジケータ／", 0);
+		char *base = utf2sjis("システム／チップインジケータ／下地", 0);
+		chips_base_len = strlen(base);
+		free(base);
+		vita_sjis_place_tag = utf2sjis("システム／場所／名札／", 0);
+		vita_sjis_place_area = utf2sjis("システム／場所／領域／", 0);
+	}
+	const uint32_t now = SDL_GetTicks();
+	struct parts_sprite *cur = &parts->sprites[parts->state];
+	struct parts_sprite *sp = &parts->sprites[PARTS_STATE_DEFAULT];
+	if (sp->type == PARTS_SPRITE_CG && sp->cg.name) {
+		Rectangle r = vita_part_rect(parts);
+		if (r.w == 40 && r.h == 40 && vita_name_starts(sp->cg.name, menu)) {
+			// MENU button: 2x, growing up and to the right
+			const float k = 2.0f;
+			return vita_anchor_note(parts, r, s, tx, ty, k, r.x * (1 - k), (r.y + r.h) * (1 - k));
+		}
+		if (vita_name_starts(sp->cg.name, place) && r.w > 0) {
+			// dungeon name plate: bigger, about its top centre
+			return vita_scale_about(1.3f, r.x + r.w / 2.0f, r.y, s, tx, ty);
+		}
+		if (vita_name_starts(sp->cg.name, vita_sjis_place_tag) && r.w > 0) {
+			// town map: place names, bigger about their centre
+			return vita_scale_about(1.25f, r.x + r.w / 2.0f, r.y + r.h / 2.0f, s, tx, ty);
+		}
+		if (vita_name_starts(sp->cg.name, chips)) {
+			// chip indicator: bigger, about the centre of its frame
+			if (sp->cg.name->size == chips_base_len && r.w > 0) {
+				chips_cx = r.x + r.w / 2.0f;
+				chips_cy = r.y + r.h / 2.0f;
+			}
+			if (chips_cx >= 0)
+				return vita_scale_about(1.4f, chips_cx, chips_cy, s, tx, ty);
+		}
+		if (vita_name_starts(sp->cg.name, clock)) {
+			// the day clock in the top-right corner
+			return vita_scale_about(1.25f, 1024, 0, s, tx, ty);
+		}
+		if (vita_name_starts(sp->cg.name, status) && parts->parent) {
+			// status panel (gold, EXP, level, luck): the labels are in this
+			// picture, so the whole panel with its numbers is enlarged
+			status_parent = parts->parent;
+			status_seen = now;
+			return vita_scale_about(1.2f, 0, 151, s, tx, ty);
+		}
+		if (vita_name_starts(sp->cg.name, msgwin) && parts_is_visible(parts)) {
+			msgwin_r = r;
+			msgwin_seen = now;
+		}
+		if (r.w == 72 && r.h == 72 && r.x < 100 && parts_is_visible(parts)
+				&& vita_name_starts(sp->cg.name, icon))
+			icons_seen = now;
+	}
+	if (status_parent && parts->parent == status_parent && now - status_seen < 300)
+		return vita_scale_about(1.2f, 0, 151, s, tx, ty);
+	// dialogue text (one part per character): a little bigger, inside the window
+	if (cur->type == PARTS_SPRITE_TEXT && now - msgwin_seen < 300) {
+		const float x = parts->global.pos.x, y = parts->global.pos.y;
+		const Rectangle w = msgwin_r;
+		if (x >= w.x && x < w.x + w.w && y >= w.y && y < w.y + w.h)
+			return vita_scale_about(1.12f, w.x + 440, w.y + 32, s, tx, ty);
+	}
+	// Lines of enlarged text stacked under each other (notices, level up,
+	// battle log) are separate parts at fixed positions: they would now
+	// overlap, so the group is spread upward from its bottom line.
+	if (cur->type == PARTS_SPRITE_CONSTRUCTION_PROCESS && cur->cproc.vita_scaled && parts->parent) {
+		float bottom;
+		if (vita_text_group_top(parts, &bottom)) {
+			*s = 1;
+			*tx = 0;
+			*ty = (parts->global.pos.y - bottom) * (VITA_LINE_SPREAD - 1);
+			return true;
+		}
+	}
+	// small numbers (HP, ...): bigger, about their position
+	if (cur->type == PARTS_SPRITE_NUMERAL && cur->common.h > 0 && cur->common.h <= 26)
+		return vita_scale_about(1.3f, parts->global.pos.x, parts->global.pos.y, s, tx, ty);
+	const int z = parts->global.z;
+	if (z >= 9100 && z < 9200 && icons_seen && now - icons_seen <= 300) {
+		const float k = 1.25f, ax = 16, ay = 128;
+		const float x = parts->global.pos.x, y = parts->global.pos.y;
+		if (x < 100) // the icon column: bigger
+			return vita_anchor_note(parts, vita_part_rect(parts), s, tx, ty, k, ax * (1 - k), ay * (1 - k));
+		if (x < 800 && y >= 100 && y < 640) { // a sub-menu: moves with its icon, keeps its spacing
+			int top = vita_submenu_top();
+			int row = (int)lroundf((top - ay) / 80.0f);
+			row = row < 0 ? 0 : row > 4 ? 4 : row;
+			return vita_anchor_note(parts, vita_part_rect(parts), s, tx, ty,
+				1, (104 - ax) * (k - 1), row * 80 * (k - 1));
+		}
+	}
+	// a highlight over one of the parts above
+	if (cur->type == PARTS_SPRITE_CG || cur->type == PARTS_SPRITE_CONSTRUCTION_PROCESS)
+		return vita_anchor_follow(parts, s, tx, ty);
+	return false;
+}
+#endif
+
 static void set_draw_filter_blend_func(int draw_filter)
 {
 	switch (draw_filter) {
@@ -65,6 +368,31 @@ static void set_draw_filter_blend_func(int draw_filter)
 static void parts_render_texture(struct texture *texture, mat4 mw_transform, Rectangle *rect, float blend_rate, vec3 add_color, vec3 multiply_color, int draw_filter, int alpha_clipper)
 {
 	mat4 wv_transform = WV_TRANSFORM(config.view_width, config.view_height);
+
+#ifdef __vita__
+	if (draw_filter == PARTS_DRAW_FILTER_NORMAL || draw_filter == PARTS_DRAW_FILTER_ADDITIVE) {
+		if (blend_rate <= 0.0f)
+			return; // invisible
+		if (rect->x <= 0 && rect->y <= 0 && rect->x + rect->w >= texture->w
+				&& rect->y + rect->h >= texture->h
+				&& !(alpha_clipper && parts_try_get(alpha_clipper))) {
+			struct gfx_render_job fast = {
+				.shader = &parts_fast_shader.shader,
+				.shape = GFX_RECTANGLE,
+				.texture = texture->handle,
+				.world_transform = mw_transform[0],
+				.view_transform = wv_transform[0],
+				.data = texture,
+			};
+			gfx_prepare_job(&fast);
+			glUniform1f(parts_fast_shader.blend_rate, blend_rate);
+			glUniform3fv(parts_fast_shader.add_color, 1, add_color);
+			glUniform3fv(parts_fast_shader.multiply_color, 1, multiply_color);
+			gfx_run_job(&fast);
+			return;
+		}
+	}
+#endif
 
 	struct gfx_render_job job = {
 		.shader = &parts_shader.shader,
@@ -117,6 +445,9 @@ static void parts_render_texture(struct texture *texture, mat4 mw_transform, Rec
 	gfx_run_job(&job);
 }
 
+#ifdef __vita__
+bool vita_parts_xform(struct parts *parts, float *s, float *tx, float *ty);
+#endif
 static void parts_render_text(struct parts *parts, struct parts_text *t)
 {
 	vec3 add_color = {
@@ -131,6 +462,10 @@ static void parts_render_text(struct parts *parts, struct parts_text *t)
 	};
 	float blend_rate = parts->global.alpha / 255.0;
 
+#ifdef __vita__
+	float vs = 1, vtx = 0, vty = 0;
+	bool vita_x = vita_parts_xform(parts, &vs, &vtx, &vty);
+#endif
 	int x = parts->global.pos.x + t->common.origin_offset.x;
 	int y = parts->global.pos.y + t->common.origin_offset.y;
 	for (int i = 0; i < t->nr_lines; i++) {
@@ -138,6 +473,14 @@ static void parts_render_text(struct parts *parts, struct parts_text *t)
 		for (int j = 0; j < line->nr_chars; j++) {
 			struct parts_text_char *ch = &line->chars[j];
 			mat4 mw_transform = WORLD_TRANSFORM(ch->t.w, ch->t.h, x, y);
+#ifdef __vita__
+			if (vita_x) {
+				mat4 pre = GLM_MAT4_IDENTITY_INIT;
+				glm_translate(pre, (vec3) { vtx, vty, 0 });
+				glm_scale(pre, (vec3) { vs, vs, 1.0f });
+				glm_mat4_mul(pre, mw_transform, mw_transform);
+			}
+#endif
 			Rectangle r = { 0, 0, ch->t.w, ch->t.h };
 			parts_render_texture(&ch->t, mw_transform, &r, blend_rate, add_color,
 					multiply_color, 0, parts->global.alpha_clipper_parts_no);
@@ -153,6 +496,13 @@ static void parts_render_cg(struct parts *parts, struct parts_common *common)
 	set_draw_filter_blend_func(parts->draw_filter);
 
 	mat4 mw_transform = GLM_MAT4_IDENTITY_INIT;
+#ifdef __vita__
+	float vs, vtx, vty;
+	if (vita_parts_xform(parts, &vs, &vtx, &vty)) {
+		glm_translate(mw_transform, (vec3) { vtx, vty, 0 });
+		glm_scale(mw_transform, (vec3) { vs, vs, 1.0f });
+	}
+#endif
 	glm_translate(mw_transform, (vec3) { parts->global.pos.x, parts->global.pos.y, 0 });
 	// FIXME: need perspective for 3D rotate
 	//glm_rotate_x(mw_transform, parts->rotation.x, mw_transform);
@@ -693,6 +1043,12 @@ void parts_dirty(possibly_unused struct parts *parts)
 void parts_render_init(void)
 {
 	gfx_load_shader(&parts_shader.shader, "shaders/parts.v.glsl", "shaders/parts.f.glsl");
+#ifdef __vita__
+	gfx_load_shader(&parts_fast_shader.shader, "shaders/render.v.glsl", "shaders/parts_fast.f.glsl");
+	parts_fast_shader.blend_rate = glGetUniformLocation(parts_fast_shader.shader.program, "blend_rate");
+	parts_fast_shader.add_color = glGetUniformLocation(parts_fast_shader.shader.program, "add_color");
+	parts_fast_shader.multiply_color = glGetUniformLocation(parts_fast_shader.shader.program, "multiply_color");
+#endif
 	parts_shader.blend_rate = glGetUniformLocation(parts_shader.shader.program, "blend_rate");
 	parts_shader.bot_left = glGetUniformLocation(parts_shader.shader.program, "bot_left");
 	parts_shader.top_right = glGetUniformLocation(parts_shader.shader.program, "top_right");

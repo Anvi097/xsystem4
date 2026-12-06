@@ -137,7 +137,9 @@ static struct glyph *font_get_glyph(struct font_size *size, uint32_t code, enum 
 	if (!slot->value)
 		slot->value = xcalloc(1, sizeof(struct glyph));
 	// render glyph
-	if (!size->font->get_glyph(size, slot->value, code, weight))
+	bool ok;
+	ok = size->font->get_glyph(size, slot->value, code, weight);
+	if (!ok)
 		return NULL;
 	return slot->value;
 }

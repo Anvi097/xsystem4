@@ -290,6 +290,11 @@ static void save_heap_to_rsave(struct rsave *rs)
 	rs->nr_heap_objs = heap_size;
 	rs->heap = xcalloc(heap_size, sizeof(void*));
 	for (size_t i = 0; i < heap_size; i++) {
+#ifdef __vita__
+		extern void vita_idle_tick(void);
+		if (!(i & 4095))
+			vita_idle_tick();
+#endif
 		rs->heap[i] = heap_item_to_rsave(i);
 	}
 }
@@ -390,6 +395,9 @@ static int save_rsave_image(const char *key, const char *path)
 		return 0;
 	}
 	free(full_path);
+#ifdef __vita__
+	setvbuf(fp, NULL, _IOFBF, 256 * 1024);
+#endif
 
 	bool encrypt = true;
 	int compression_level = 1;
@@ -992,6 +1000,9 @@ static int write_rsave_image_comments(const char *key, const char *path, struct 
 		return 0;
 	}
 	free(full_path);
+#ifdef __vita__
+	setvbuf(fp, NULL, _IOFBF, 256 * 1024);
+#endif
 
 	bool encrypt = true;
 	int compression_level = 1;

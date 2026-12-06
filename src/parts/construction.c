@@ -1,3 +1,4 @@
+#include <math.h>
 /* Copyright (C) 2019 Nunuhara Cabbage <nunuhara@haniwa.technology>
  *
  * This program is free software; you can redistribute it and/or modify
@@ -570,9 +571,160 @@ static bool build_gray_filter(struct parts_construction_process *cproc, struct p
 	return true;
 }
 
+#ifdef __vita__
+/*
+ * Port-only: text is hard to read on the Vita's small screen. A construction
+ * process that only creates, fills and draws text (button labels, battle
+ * messages, names, ...) is drawn 1.3x bigger: texture, positions and font
+ * size. The part keeps its origin rule, so centred labels stay centred.
+ */
+#define VITA_TEXT_SCALE 1.3f
+static float vita_cp_text_scale(struct parts_construction_process *cproc)
+{
+	bool text = false;
+	int w = 0, h = 0;
+	struct parts_cp_op *op;
+	TAILQ_FOREACH(op, &cproc->ops, entry) {
+		switch (op->type) {
+		case PARTS_CP_CREATE:
+		case PARTS_CP_CREATE_PIXEL_ONLY:
+			w = op->create.w;
+			h = op->create.h;
+			break;
+		case PARTS_CP_FILL:
+		case PARTS_CP_FILL_ALPHA_COLOR:
+		case PARTS_CP_FILL_AMAP:
+		case PARTS_CP_FILL_WITH_ALPHA:
+		case PARTS_CP_DRAW_RECT:
+			break;
+		case PARTS_CP_DRAW_TEXT:
+		case PARTS_CP_COPY_TEXT:
+			text = true;
+			break;
+		default:
+			return 1.0f; // pictures: leave alone
+		}
+	}
+	const float k = VITA_TEXT_SCALE;
+	if (!text || w <= 0 || h <= 0 || w * k > 800 || h * k > 300)
+		return 1.0f;
+	return k;
+}
+
+static bool vita_build_cp_scaled(struct parts *parts, struct parts_construction_process *cproc, float k)
+{
+	struct parts_cp_op *op;
+	TAILQ_FOREACH(op, &cproc->ops, entry) {
+		bool ok = true;
+		switch (op->type) {
+		case PARTS_CP_CREATE:
+		case PARTS_CP_CREATE_PIXEL_ONLY: {
+			struct parts_cp_create c = { (int)ceilf(op->create.w * k), (int)ceilf(op->create.h * k) };
+			ok = op->type == PARTS_CP_CREATE ? build_create(parts, cproc, &c)
+				: build_create_pixel_only(parts, cproc, &c);
+			break;
+		}
+		case PARTS_CP_FILL:
+		case PARTS_CP_FILL_ALPHA_COLOR:
+		case PARTS_CP_FILL_AMAP:
+		case PARTS_CP_FILL_WITH_ALPHA:
+		case PARTS_CP_DRAW_RECT: {
+			struct parts_cp_fill f = op->fill;
+			f.x = (int)floorf(f.x * k);
+			f.y = (int)floorf(f.y * k);
+			f.w = (int)ceilf(f.w * k);
+			f.h = (int)ceilf(f.h * k);
+			switch (op->type) {
+			case PARTS_CP_FILL: ok = build_fill(cproc, &f); break;
+			case PARTS_CP_FILL_ALPHA_COLOR: ok = build_fill_alpha_color(cproc, &f); break;
+			case PARTS_CP_FILL_AMAP: ok = build_fill_amap(cproc, &f); break;
+			case PARTS_CP_FILL_WITH_ALPHA: ok = build_fill_with_alpha(cproc, &f); break;
+			default: ok = build_draw_rect(cproc, &f); break;
+			}
+			break;
+		}
+		case PARTS_CP_DRAW_TEXT:
+		case PARTS_CP_COPY_TEXT: {
+			struct parts_cp_text t = op->text;
+			t.x = (int)roundf(t.x * k);
+			t.y = (int)roundf(t.y * k);
+			t.line_space = (int)roundf(t.line_space * k);
+			t.style.size *= k;
+			t.style.bold_width *= k;
+			t.style.edge_left *= k;
+			t.style.edge_up *= k;
+			t.style.edge_right *= k;
+			t.style.edge_down *= k;
+			t.style.font_spacing *= k;
+			t.style.font_size = NULL; // cached for the old size
+			ok = op->type == PARTS_CP_DRAW_TEXT ? build_draw_text(cproc, &t) : build_copy_text(cproc, &t);
+			break;
+		}
+		default:
+			break;
+		}
+		if (!ok)
+			return false;
+	}
+	parts_dirty(parts);
+	return true;
+}
+#endif
+
+#ifdef __vita__
+/*
+ * A short line of text drawn over a picture (the name on a card) is drawn
+ * 1.25x bigger, about its centre, kept inside the picture.
+ */
+static struct parts_cp_text vita_text_on_picture(struct parts_construction_process *cproc,
+		struct parts_cp_text *op)
+{
+	struct parts_cp_text t = *op;
+	const int W = cproc->common.texture.w;
+	if (W < 100 || W > 400 || t.style.size > 26 || t.style.size < 8
+			|| !t.text || strchr(t.text->text, '\n'))
+		return t;
+	const float w0 = gfx_size_text(&t.style, t.text->text);
+	if (w0 <= 0)
+		return t;
+	float k = 1.25f;
+	if (w0 * k > W - 4)
+		k = (W - 4) / w0;
+	if (k < 1.03f)
+		return t;
+	t.style.size *= k;
+	t.style.bold_width *= k;
+	t.style.edge_left *= k;
+	t.style.edge_up *= k;
+	t.style.edge_right *= k;
+	t.style.edge_down *= k;
+	t.style.font_spacing *= k;
+	t.style.font_size = NULL;
+	const float w1 = gfx_size_text(&t.style, t.text->text);
+	float x = t.x - (w1 - w0) / 2;
+	if (fabsf(op->x + w0 / 2 - W / 2.0f) < W * 0.25f)
+		x = (W - w1) / 2; // a name on a card: centred
+	if (x > W - 2 - w1)
+		x = W - 2 - w1;
+	if (x < 2)
+		x = 2;
+	t.x = (int)roundf(x);
+	t.y = (int)roundf(t.y - op->style.size * (k - 1) / 2);
+	if (t.y < 0)
+		t.y = 0;
+	return t;
+}
+#endif
+
 bool parts_build_construction_process(struct parts *parts,
 		struct parts_construction_process *cproc)
 {
+#ifdef __vita__
+	float vita_k = vita_cp_text_scale(cproc);
+	cproc->vita_scaled = vita_k != 1.0f;
+	if (vita_k != 1.0f)
+		return vita_build_cp_scaled(parts, cproc, vita_k);
+#endif
 	struct parts_cp_op *op;
 	TAILQ_FOREACH(op, &cproc->ops, entry) {
 		switch (op->type) {
@@ -617,10 +769,26 @@ bool parts_build_construction_process(struct parts *parts,
 				return false;
 			break;
 		case PARTS_CP_DRAW_TEXT:
+#ifdef __vita__
+		{
+			struct parts_cp_text t = vita_text_on_picture(cproc, &op->text);
+			if (!build_draw_text(cproc, &t))
+				return false;
+			break;
+		}
+#endif
 			if (!build_draw_text(cproc, &op->text))
 				return false;
 			break;
 		case PARTS_CP_COPY_TEXT:
+#ifdef __vita__
+		{
+			struct parts_cp_text t = vita_text_on_picture(cproc, &op->text);
+			if (!build_copy_text(cproc, &t))
+				return false;
+			break;
+		}
+#endif
 			if (!build_copy_text(cproc, &op->text))
 				return false;
 			break;
