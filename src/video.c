@@ -24,6 +24,7 @@ extern int vita_main_thread;
 #include <cglm/cglm.h>
 #include <string.h>
 #include <errno.h>
+#include <sys/stat.h>
 #include <limits.h>
 
 #include "system4.h"
@@ -125,9 +126,115 @@ GLuint gfx_load_shader_file(const char *path, GLenum type, const char *defines)
 	return shader;
 }
 
+#ifdef __vita__
+/*
+ * Compiling the shaders on the Vita takes about 12 seconds at every start.
+ * The compiled programs are kept in ux0:data/xsystem4/shaders, under a hash
+ * of their sources and of this build.
+ */
+#define VITA_SHADER_DIR "ux0:data/xsystem4/shaders"
+#define VITA_SHADER_MAGIC 0x31485358 // "XSH1"
+
+static uint64_t vita_fnv1a(uint64_t h, const char *s)
+{
+	for (; *s; s++) {
+		h ^= (uint8_t)*s;
+		h *= 1099511628211ULL;
+	}
+	return h;
+}
+
+static uint32_t vita_sum(const uint8_t *p, size_t n)
+{
+	uint32_t a = 1, b = 0;
+	for (size_t i = 0; i < n; i++) {
+		a = (a + p[i]) % 65521;
+		b = (b + a) % 65521;
+	}
+	return (b << 16) | a;
+}
+
+static void vita_shader_cache_path(const char *vertex_shader_path, const char *fragment_shader_path,
+		char *path, size_t n)
+{
+	uint64_t h = 14695981039346656037ULL;
+	h = vita_fnv1a(h, __DATE__ " " __TIME__);
+	h = vita_fnv1a(h, glsl_preamble);
+	GLchar *v = read_shader_file(vertex_shader_path);
+	GLchar *f = read_shader_file(fragment_shader_path);
+	h = vita_fnv1a(h, v);
+	h = vita_fnv1a(h, "\n//fragment\n");
+	h = vita_fnv1a(h, f);
+	SDL_free(v);
+	SDL_free(f);
+	snprintf(path, n, VITA_SHADER_DIR "/%016llx.bin", (unsigned long long)h);
+}
+
+// load PROGRAM from the cache; false if it is not there (or not usable)
+static bool vita_shader_load(GLuint program, const char *path)
+{
+	size_t n = 0;
+	uint32_t *data = SDL_LoadFile(path, &n);
+	if (!data)
+		return false;
+	bool ok = n > 12 && data[0] == VITA_SHADER_MAGIC && data[1] == n - 12
+		&& data[2] == vita_sum((uint8_t *)&data[3], n - 12);
+	if (ok) {
+		glProgramBinary(program, 0, &data[3], n - 12);
+		GLint linked = 0;
+		glGetProgramiv(program, GL_LINK_STATUS, &linked);
+		ok = linked;
+	}
+	SDL_free(data);
+	return ok;
+}
+
+static void vita_shader_store(GLuint program, const char *path)
+{
+	GLint len = 0;
+	glGetProgramiv(program, GL_PROGRAM_BINARY_LENGTH, &len);
+	if (len <= 0)
+		return;
+	uint32_t *data = xcalloc(1, len + 12);
+	GLsizei got = 0;
+	GLenum format = 0;
+	glGetProgramBinary(program, len, &got, &format, &data[3]);
+	if (got > 0 && got <= len) {
+		data[0] = VITA_SHADER_MAGIC;
+		data[1] = got;
+		data[2] = vita_sum((uint8_t *)&data[3], got);
+		mkdir(VITA_SHADER_DIR, 0777);
+		char tmp[PATH_MAX + 8];
+		snprintf(tmp, sizeof tmp, "%s.tmp", path);
+		FILE *fp = fopen(tmp, "wb");
+		if (fp) {
+			bool written = fwrite(data, 1, got + 12, fp) == (size_t)got + 12;
+			written = fclose(fp) == 0 && written;
+			if (written) {
+				rename(tmp, path);
+				fprintf(stderr, "vita-shader: compiled and saved %s\n", path);
+			}
+			else
+				remove(tmp);
+		}
+	}
+	free(data);
+}
+#endif
+
 void gfx_load_shader(struct shader *dst, const char *vertex_shader_path, const char *fragment_shader_path)
 {
 	GLuint program = glCreateProgram();
+#ifdef __vita__
+	char cache_path[PATH_MAX];
+	vita_shader_cache_path(vertex_shader_path, fragment_shader_path, cache_path, sizeof cache_path);
+	bool cached = vita_shader_load(program, cache_path);
+	if (!cached) {
+		glDeleteProgram(program);
+		program = glCreateProgram();
+	}
+	if (!cached) {
+#endif
 	GLuint vertex_shader = gfx_load_shader_file(vertex_shader_path, GL_VERTEX_SHADER, NULL);
 	GLuint fragment_shader = gfx_load_shader_file(fragment_shader_path, GL_FRAGMENT_SHADER, NULL);
 
@@ -139,6 +246,10 @@ void gfx_load_shader(struct shader *dst, const char *vertex_shader_path, const c
 	glGetProgramiv(program, GL_LINK_STATUS, &link_success);
 	if (!link_success)
 		ERROR("Failed to link shader: %s, %s", vertex_shader_path, fragment_shader_path);
+#ifdef __vita__
+	vita_shader_store(program, cache_path);
+	}
+#endif
 
 	dst->program = program;
 	dst->world_transform = glGetUniformLocation(program, "world_transform");
